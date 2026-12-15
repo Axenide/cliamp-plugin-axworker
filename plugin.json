@@ -1,0 +1,18 @@
+{
+  "abi": 1,
+  "id": "axworker",
+  "name": "Axworker",
+  "version": "2.0.0",
+  "description": "Push now-playing metadata to a Cloudflare Worker or a debug state file.",
+  "permissions": ["http", "fs", "credentials"],
+  "events": ["app.start", "app.quit", "track.change", "playback.state", "playback.stop"],
+  "commands": ["status"],
+  "fields": [
+    {"key": "worker_url", "label": "Worker base URL"},
+    {"key": "secret", "label": "Worker secret", "secret": true},
+    {"key": "debug", "label": "Write to a debug file instead"},
+    {"key": "debug_file", "label": "Absolute debug file path"},
+    {"key": "heartbeat", "label": "Heartbeat interval (seconds)"},
+    {"key": "lookup_covers", "label": "Look up cover art"}
+  ]
+}
