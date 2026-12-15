@@ -1,49 +1,55 @@
 # cliamp-plugin-axworker
 
-A [cliamp](https://github.com/bjarneo/cliamp) plugin that pushes now-playing
-metadata to a Cloudflare Worker (e.g. to feed a player widget on a website).
-It also derives cover art: YouTube/YouTube Music thumbnails come from the
-video ID, and local files are resolved through the iTunes Search API with a
-Deezer fallback (cached in `cliamp.store`).
+Axworker sends now-playing metadata from [Cliamp](https://github.com/bjarneo/cliamp)
+to a Cloudflare Worker, for example to display what you're listening to on your
+website. It runs as a WebAssembly plugin on Cliamp 3.
 
-## Files
+## Build and install
 
-- `axworker.lua` — the plugin (entry point; installs as `axworker`)
-- `watcher.sh` — dev-only forwarder: tails the debug state file and POSTs it to a local worker
-- `test.lua` — standalone harness (stubbed cliamp sandbox) used to test the plugin; run with `lua5.1 test.lua`
-
-## Install
+From this checkout, with **Cliamp 3.0+** and **Go 1.26+**:
 
 ```sh
-cliamp plugins install Axenide/cliamp-plugin-axworker
-cliamp plugins trust axworker
+cliamp plugins build .
+cliamp plugins check ./axworker.wasm
+cliamp plugins install ./axworker.wasm
 ```
 
-No permissions are declared (HTTP, store and state-file writes are sandbox-allowed).
+Review and approve the permissions at install, then restart Cliamp. If you
+already have a built `axworker.wasm`, you can install it without Go.
 
-## Configuration
+Upgrading from Lua? The plugin still uses the ID `axworker`, so it keeps the
+same configuration section and cover cache. Cliamp 3 ignores the old `.lua`
+file and requires a new approval for the Wasm file.
 
-In `~/.config/cliamp/config.toml`:
+## Configure
+
+Run `cliamp plugins setup axworker`, or edit `~/.config/cliamp/config.toml`:
 
 ```toml
 [plugins.axworker]
-# Production: POST to the deployed worker.
 worker_url = "https://your-worker.example.workers.dev"
-secret = "<PLAYER_SECRET>"
-
-# Debug: write the payload to a state file instead (see watcher.sh).
-debug = false
-# debug_file = "~/.local/share/cliamp/axworker-state.json"  # default
-
-# Seconds between keepalive sends while playing (worker marks the track
-# stale after 2 minutes without updates). Default: 60.
+secret = "$PLAYER_SECRET"
 heartbeat = 60
-
-# Resolve covers for local files via iTunes/Deezer. Default: true.
 lookup_covers = true
 ```
 
-Payload sent to `POST /update` (matches the worker contract):
+Set `PLAYER_SECRET` in the environment that launches Cliamp, or enter the secret
+in the setup wizard to store it separately. An existing literal `secret` in
+`config.toml` still works if no secret has been saved through the wizard.
+
+Axworker needs `http` to send updates and look up cover art, `credentials` to
+read the saved Worker secret, and `fs` for optional debug output.
+
+Inspect the current state of the running plugin with:
+
+```sh
+cliamp plugins call axworker status
+cliamp plugins logs axworker
+```
+
+## Updates and cover art
+
+Updates are sent to `POST /update` as JSON with `Authorization: Bearer <secret>`:
 
 ```json
 {
@@ -56,78 +62,54 @@ Payload sent to `POST /update` (matches the worker contract):
 }
 ```
 
-Sends happen on: track change, play/pause/stop transitions, radio stream
-title changes, and the periodic heartbeat while playing. State transitions
-and heartbeats are deduplicated; a failed POST is retried at most every 5 s.
+Axworker sends updates on track changes, playback transitions and radio metadata
+changes, and sends a heartbeat while playing (every 60 seconds by default).
+Failed updates are retried after five seconds.
 
-## Cover art
+The first update doesn't wait for cover art. If a cover is found, Axworker sends
+a second update. For YouTube and YouTube Music, it checks `maxresdefault.jpg`
+and `hq720.jpg` before falling back to `mqdefault.jpg`. For other tracks it
+searches iTunes, then Deezer, by artist and album (or title if there is no album).
+It skips those searches for live radio. Results are cached in Cliamp's plugin
+store, up to 200 entries. Set `lookup_covers = false` to disable cover lookups.
 
-1. YouTube/YouTube Music: video ID extracted from the path (`watch?v=`,
-   `youtu.be/`, `shorts/`, `embed/`, `live/`) → `i.ytimg.com/vi/<id>/hqdefault.jpg`;
-   `url` is the video URL.
-2. Other non-live tracks: iTunes Search (`artist + album`, falling back to
-   `artist + title`), then Deezer. `url` becomes the track/album page when
-   the player itself has none. Results cached (200 entries) in
-   `~/.local/share/cliamp/plugins/axworker/store.json`.
-3. Live radio: no lookup (covers would be wrong).
+## Local development
 
-The initial send is not delayed by lookups: the cover is patched in with a
-second send once resolved.
-
-## Debug workflow
-
-### Option A: Tailscale (no watcher, recommended)
-
-`cliamp.http` blocks loopback and RFC1918 addresses, but Tailscale's CGNAT
-range (`100.64.0.0/10`) passes the guard (verified against cliamp's
-`ssrfGuard`: it only checks `IsLoopback`, `IsPrivate`, `IsLinkLocalUnicast`,
-`IsLinkLocalMulticast`, `IsMulticast`, `IsUnspecified`). So the plugin can
-POST to the local worker through the tailnet as if it were production:
-
-```sh
-# In your worker project: listen on all interfaces
-# (wrangler dev binds 127.0.0.1 by default)
-wrangler dev --ip 0.0.0.0
-```
+To send directly to a local Worker, explicitly allow its IP and port in Cliamp:
 
 ```toml
+[plugins]
+allowed_private_addresses = ["127.0.0.1:8787"]
+
 [plugins.axworker]
-worker_url = "http://<tailscale-ip>:8787"   # your node's 100.x.y.z address
-secret = "devsecret"                        # matches worker/.dev.vars
+worker_url = "http://127.0.0.1:8787"
+secret = "devsecret"
 ```
 
-A MagicDNS name also works as long as Tailscale DNS is active in the system
-resolver: the name (e.g. `http://myhost:8787`) resolves to the node's `100.x`
-address, which passes the guard. Use the literal IP if MagicDNS is disabled.
-
-### Option B: state file + watcher
-
-`cliamp.http` cannot reach `localhost`, so `watcher.sh` bridges the gap:
-
-```sh
-# Terminal 1: the worker (in your worker project)
-wrangler dev
-
-# Terminal 2: the forwarder (env-overridable: AXWORKER_URL, AXWORKER_SECRET,
-# AXWORKER_STATE_FILE, AXWORKER_POLL)
-./watcher.sh
-```
+To inspect the payload without sending it from Cliamp, use debug mode:
 
 ```toml
 [plugins.axworker]
 debug = true
+debug_file = "/home/you/.local/share/cliamp/axworker-state.json"
+lookup_covers = false
 ```
 
-The plugin writes each payload to `~/.local/share/cliamp/axworker-state.json`;
-the watcher POSTs it to `http://localhost:8787/update` with `Bearer devsecret`
-(its defaults; override via the env vars above).
+Replace `/home/you` with your actual home directory. Set `debug_file` to an
+absolute path that Cliamp lets plugins write, such as a file in its data
+directory. In Wasm, Axworker can't read `HOME` to infer the old default path.
+Optionally run `./watcher.sh` to forward the file to a local Worker. If you use
+a different path, pass it to the watcher via `AXWORKER_STATE_FILE`.
 
-## Production
+## Tests
 
 ```sh
-wrangler deploy
-wrangler secret put PLAYER_SECRET
+go test ./...
+cliamp plugins build .
+cliamp plugins check ./axworker.wasm
+cliamp plugins test ./axworker.wasm
 ```
 
-Then set `worker_url` + `secret` in `config.toml` and `debug = false`.
-No watcher needed — the plugin POSTs directly over HTTPS.
+The Go tests cover playback events, retries, cover lookups and the cache using
+fake host services. `cliamp plugins test` checks that the Wasm guest initializes
+and handles lifecycle events in Cliamp's diagnostic host.
