@@ -253,3 +253,54 @@ func TestWorkerStopCancelsPendingLookup(t *testing.T) {
 		t.Fatalf("expected a fresh lookup on resume, got %#v", got)
 	}
 }
+
+func TestWorkerDeduplicatesPairedTrackEvents(t *testing.T) {
+	for _, order := range []string{"playback first", "track first"} {
+		t.Run(order, func(t *testing.T) {
+			host := &fakeWorkerHost{}
+			w := newWorker(workerConfig{WorkerURL: "https://worker.example", Secret: "sekret", LookupCovers: true}, host)
+			track := trackEvent{Title: "Video", Album: "Album", Path: "youtu.be/abcdefghijk"}
+			first, second := w.PlaybackState, w.TrackChanged
+			if order == "track first" {
+				first, second = second, first
+			}
+			const playing = `{"title":"Video","artist":"","album":"Album","coverUrl":"","url":"","playing":true}`
+			first(track, true, 1)
+			assertUpdate(t, host, 0, playing)
+			w.Tick(2)
+			second(track, true, 2)
+			assertCallCount(t, host, 2)
+			w.Tick(3)
+			assertCallCount(t, host, 3)
+			if got := host.calls[2]; got.method != "HEAD" || !strings.HasSuffix(got.url, "/hq720.jpg") {
+				t.Fatalf("duplicate event reset the pending lookup: %#v", got)
+			}
+			w.Stop(4)
+			assertUpdate(t, host, 3, strings.Replace(playing, "true", "false", 1))
+			first(track, true, 5)
+			second(track, true, 5)
+			assertCallCount(t, host, 5)
+			assertUpdate(t, host, 4, playing)
+		})
+	}
+}
+
+func TestWorkerPairedEventsPreserveMetadataUpdates(t *testing.T) {
+	host := &fakeWorkerHost{}
+	w := newWorker(workerConfig{WorkerURL: "https://worker.example", Secret: "sekret"}, host)
+	track := trackEvent{Title: "Song", Artist: "Artist", Path: "/song.mp3"}
+	w.PlaybackState(track, true, 1)
+	track.Album = "Album"
+	w.TrackChanged(track, true, 1)
+	assertUpdate(t, host, 1, `{"title":"Song","artist":"Artist","album":"Album","coverUrl":"","url":"","playing":true}`)
+	withoutAlbum := track
+	withoutAlbum.Album = ""
+	w.PlaybackState(withoutAlbum, true, 2)
+	assertCallCount(t, host, 2)
+	track.Album = "Corrected Album"
+	w.PlaybackState(track, true, 3)
+	assertUpdate(t, host, 2, `{"title":"Song","artist":"Artist","album":"Corrected Album","coverUrl":"","url":"","playing":true}`)
+	track.Title = "Corrected Song"
+	w.TrackChanged(track, true, 4)
+	assertUpdate(t, host, 3, `{"title":"Corrected Song","artist":"Artist","album":"Corrected Album","coverUrl":"","url":"","playing":true}`)
+}

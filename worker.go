@@ -111,24 +111,28 @@ func newWorker(config workerConfig, host workerHost) *worker {
 }
 
 func (w *worker) TrackChanged(track trackEvent, playing bool, now int64) {
-	if w.closed {
-		return
-	}
-	w.setTrack(track, playing, now)
-	w.startLookup()
+	w.updateTrack(track, playing, now, true)
 }
 
 func (w *worker) PlaybackState(track trackEvent, playing bool, now int64) {
+	w.updateTrack(track, playing, now, false)
+}
+
+func (w *worker) updateTrack(track trackEvent, playing bool, now int64, explicitChange bool) {
 	if w.closed {
 		return
 	}
-	if track.Title != w.track.Title || track.Artist != w.track.Artist || track.Path != w.track.Path {
+	sameTrack := track.Title == w.track.Title && track.Artist == w.track.Artist && track.Path == w.track.Path
+	if sameTrack && !explicitChange && track.Album == "" {
+		track.Album = w.track.Album
+	}
+	if !sameTrack || track.Album != w.track.Album {
 		w.setTrack(track, playing, now)
 	} else if playing != w.state.Playing {
 		w.state.Playing, w.dirty = playing, true
 		w.push(now)
 	}
-	if playing {
+	if playing || explicitChange {
 		w.startLookup()
 	}
 }
